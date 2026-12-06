@@ -746,6 +746,11 @@ class DockerContainers {
 
         pending = /** @type {Buffer} */ (pending.subarray(offset))
       })
+      // The two arms stay distinct. A stream that ends cleanly resolves with the frames it
+      // demuxed, so a caller that reads an exit-code marker out of the output can still tell
+      // "the marker never arrived" from "this stream broke"; an error rejects with the stream
+      // error, which has to carry the cause the transport attached to the socket carrying this
+      // stream. Collapsing them leaves a caller with an exec that has no exit code and no cause.
       stream.on("error", reject)
       stream.on("end", () => {
         resolve({

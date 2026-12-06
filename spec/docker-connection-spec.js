@@ -755,6 +755,48 @@ describe("DockerConnection", () => {
     }
   })
 
+  it("releases the socket error listener when a streamed response is destroyed before its first read", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, {"Content-Type": "application/vnd.docker.raw-stream"})
+      res.write("partial stream output")
+    })
+
+    await new Promise((resolve) => server.listen(0, resolve))
+    const port = server.address().port
+    const sockets = []
+    const listenerCountAtConnect = []
+    const connection = new DockerConnection({
+      host: "127.0.0.1",
+      port,
+      createConnection(options, oncreate) {
+        const socket = net.connect(options, () => {
+          sockets.push(socket)
+          listenerCountAtConnect.push(socket.listenerCount("error"))
+          oncreate?.(null, socket)
+        })
+
+        return socket
+      }
+    })
+
+    try {
+      const {stream} = await connection.requestStream({method: "POST", path: "/exec/exec-123/start"})
+      const socket = sockets[0]
+      const baseline = listenerCountAtConnect[0]
+
+      expect(socket.listenerCount("error")).toEqual(baseline + 1)
+
+      stream.destroy()
+
+      await new Promise((resolve) => stream.once("close", resolve))
+
+      expect(socket.listenerCount("error")).toEqual(baseline)
+    } finally {
+      connection.close()
+      server.close()
+    }
+  })
+
   it("maps raw ETIMEDOUT streaming response errors to DockerConnectionTimeoutError", async () => {
     const connection = new DockerConnection({host: "127.0.0.1", port: 2375, timeoutMs: 120_000})
 

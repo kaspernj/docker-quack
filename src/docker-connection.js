@@ -477,9 +477,22 @@ class DockerConnection {
     }
 
     return {
-      stream: this.responseReadableStream(response.stream(), options.method, fullPath, timeoutMs),
+      stream: this.responseReadableStream(response.stream(), options.method, fullPath, timeoutMs, this.responseSocket(response)),
       statusCode: response.status
     }
+  }
+
+  /**
+   * The socket that carries a streamed response body, when the transport exposes one.
+   * @param {import("snapreq/response").default} response
+   * @returns {import("node:events").EventEmitter | null}
+   */
+  responseSocket(response) {
+    const rawStream = response.nodeStream
+
+    if (!rawStream || !("socket" in rawStream)) return null
+
+    return /** @type {import("node:events").EventEmitter | null} */ (/** @type {unknown} */ (rawStream.socket))
   }
 
   /**
@@ -487,20 +500,56 @@ class DockerConnection {
    * @param {string} method
    * @param {string} fullPath
    * @param {number} timeoutMs
+   * @param {import("node:events").EventEmitter | null} [socket] - Socket carrying this response body.
    * @returns {import("node:stream").Readable}
    */
-  responseReadableStream(source, method, fullPath, timeoutMs) {
+  responseReadableStream(source, method, fullPath, timeoutMs, socket = null) {
     const connection = this
 
-    return Readable.from((async function* () {
+    /** @type {Error | null} */
+    let socketError = null
+
+    /** @param {unknown} error */
+    const recordSocketError = (error) => {
+      if (socketError === null) socketError = /** @type {Error} */ (error)
+    }
+
+    const stream = Readable.from((async function* () {
       try {
         for await (const chunk of source) {
           yield chunk
         }
       } catch (error) {
-        throw connection.mapSnapReqTimeoutError(error, method, fullPath, timeoutMs)
+        const mapped = connection.mapSnapReqTimeoutError(error, method, fullPath, timeoutMs)
+
+        // A body cut before completion is reported as Node's own `aborted`, which drops
+        // the error the transport attached to the socket carrying this stream. The caller
+        // classifies the loss from that error, so it has to survive to the demux boundary.
+        if (socketError !== null && mapped instanceof Error && mapped !== socketError) {
+          const existingCause = /** @type {Error & {cause?: unknown}} */ (mapped).cause
+
+          if (existingCause === undefined) {
+            Object.defineProperty(mapped, "cause", {configurable: true, value: socketError})
+          }
+        }
+
+        throw mapped
       }
     })())
+
+    if (socket) {
+      socket.on("error", recordSocketError)
+
+      // The generator body is not entered until the first read, so a stream destroyed
+      // before any read never runs a cleanup inside it. Detaching on the stream's own
+      // `close` covers that case too, which is what keeps a pooled socket from collecting
+      // one listener per abandoned stream.
+      stream.once("close", () => {
+        socket.removeListener("error", recordSocketError)
+      })
+    }
+
+    return stream
   }
 
   /**
