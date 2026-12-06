@@ -514,11 +514,7 @@ class DockerConnection {
       if (socketError === null) socketError = /** @type {Error} */ (error)
     }
 
-    if (socket) {
-      socket.on("error", recordSocketError)
-    }
-
-    return Readable.from((async function* () {
+    const stream = Readable.from((async function* () {
       try {
         for await (const chunk of source) {
           yield chunk
@@ -538,10 +534,22 @@ class DockerConnection {
         }
 
         throw mapped
-      } finally {
-        if (socket) socket.removeListener("error", recordSocketError)
       }
     })())
+
+    if (socket) {
+      socket.on("error", recordSocketError)
+
+      // The generator body is not entered until the first read, so a stream destroyed
+      // before any read never runs a cleanup inside it. Detaching on the stream's own
+      // `close` covers that case too, which is what keeps a pooled socket from collecting
+      // one listener per abandoned stream.
+      stream.once("close", () => {
+        socket.removeListener("error", recordSocketError)
+      })
+    }
+
+    return stream
   }
 
   /**
