@@ -1,4 +1,6 @@
 import http from "node:http"
+import net from "node:net"
+import {EventEmitter} from "node:events"
 import {Readable} from "node:stream"
 import {gunzipSync} from "node:zlib"
 import {describe, expect, it} from "velocious/build/src/testing/test.js"
@@ -51,6 +53,23 @@ function captureRequest(req, callback) {
       headers: req.headers
     })
   })
+}
+
+/**
+ * One multiplexed exec-stream frame: [stream_type, 0, 0, 0, size(4 bytes big-endian), payload].
+ * @param {1 | 2} streamType
+ * @param {string} payload
+ * @returns {Buffer}
+ */
+function multiplexedFrame(streamType, payload) {
+  const body = Buffer.from(payload)
+  const frame = Buffer.alloc(8 + body.length)
+
+  frame.writeUInt8(streamType, 0)
+  frame.writeUInt32BE(body.length, 4)
+  body.copy(frame, 8)
+
+  return frame
 }
 
 describe("DockerContainers", () => {
@@ -936,6 +955,112 @@ describe("DockerContainers", () => {
 
     await expect(async () => await containers.exec({id: "container-123", Cmd: ["npm", "test"]}))
       .toThrow("Docker exec exec-123 did not report an exit code after the output stream ended (Running=true, ExitCode=null). The Docker exec stream may have ended before the command completed.")
+  })
+
+  it("demuxStream keeps a clean end as a clean end when no exit-code marker frame arrives", async () => {
+    const containers = new DockerContainers(new FakeDockerConnection())
+    const frames = []
+
+    const demuxed = await containers.demuxStream(
+      Readable.from([multiplexedFrame(1, "output before the marker\n"), multiplexedFrame(2, "stderr before the marker\n")]),
+      (frame) => frames.push(frame)
+    )
+
+    expect(frames).toEqual([
+      {stream: "stdout", data: "output before the marker\n"},
+      {stream: "stderr", data: "stderr before the marker\n"}
+    ])
+    expect(demuxed).toEqual({stdout: "", stderr: ""})
+  })
+
+  it("demuxStream rejects with the error the transport attached to the pooled socket carrying the exec stream", async () => {
+    const refusal = Object.assign(
+      new Error("Reverse gateway stream was reset (RESUME_STATE_MISMATCH: morpheus-zyxel)"),
+      {name: "SocketductStreamError", code: "RESUME_STATE_MISMATCH"}
+    )
+    const sockets = []
+
+    const server = await createMockServer((req, res) => {
+      captureRequest(req, () => {
+        if (req.url.endsWith("/exec")) {
+          jsonResponse(res, 201, {Id: "exec-pooled-1"})
+          return
+        }
+
+        if (req.url.endsWith("/json")) {
+          jsonResponse(res, 200, {ExitCode: 0, Running: false})
+          return
+        }
+
+        res.writeHead(200, {"Content-Type": "application/vnd.docker.raw-stream"})
+        res.write(multiplexedFrame(1, "output before the reset\n"))
+      })
+    })
+
+    const port = server.address().port
+    const docker = Docker.open({
+      host: "127.0.0.1",
+      port,
+      createConnection: (options, oncreate) => {
+        const socket = net.connect(options, () => oncreate?.(null, socket))
+
+        sockets.push(socket)
+
+        return socket
+      }
+    })
+
+    try {
+      const frames = []
+      let firstFrameArrived
+      const firstFrame = new Promise((resolve) => { firstFrameArrived = resolve })
+
+      const execPromise = docker.containers.exec({
+        id: "container-123",
+        Cmd: ["sleep", "5"],
+        onOutput: (output) => {
+          frames.push(output)
+
+          if (frames.length === 1) firstFrameArrived()
+        }
+      })
+
+      await firstFrame
+
+      // The exec create and the exec START rode one keep-alive connection, so the
+      // refusal lands on the socket that carries this exec's own stream.
+      expect(sockets.length).toEqual(1)
+
+      sockets[0].destroy(refusal)
+
+      let failure
+
+      try {
+        await execPromise
+      } catch (error) {
+        failure = error
+      }
+
+      expect(failure).toBeInstanceOf(Error)
+      expect(failure?.cause).toBe(refusal)
+      expect(failure?.code).toEqual("ECONNRESET")
+    } finally {
+      docker.close()
+      server.close()
+    }
+  })
+
+  it("demuxStream does not reclassify a stream that already ended cleanly when an error arrives afterwards", async () => {
+    const containers = new DockerContainers(new FakeDockerConnection())
+    const stream = new EventEmitter()
+    const demuxed = containers.demuxStream(stream)
+
+    stream.emit("data", multiplexedFrame(1, "output before the marker\n"))
+    stream.emit("end")
+
+    expect(await demuxed).toEqual({stdout: "output before the marker\n", stderr: ""})
+
+    stream.emit("error", new Error("hub refusal on the pooled socket after the stream settled"))
   })
 
   it("logs() with onOutput streams frames without buffering", async () => {
