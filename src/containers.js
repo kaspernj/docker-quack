@@ -172,6 +172,7 @@ import DockerImageTagger from "./image-tagging.js"
  * @property {(output: {stream: "stdout" | "stderr", data: string}) => void} [onOutput] - Called with each chunk as it arrives
  * @property {AbortSignal} [signal] - Optional signal to abort the exec stream
  * @property {number} [timeoutMs] - Optional per-request timeout for the exec create/start/inspect requests.
+ * @property {number} [idleTimeoutMs] - Inactivity timeout for the exec start stream. Falls back to the connection `streamIdleTimeoutMs`; `0` disables it for commands that are expected to stay quiet.
  */
 
 /**
@@ -314,17 +315,21 @@ class DockerContainers {
   }
 
   /**
-   * Remove a container.
-   * @param {{id: string, force?: boolean, signal?: AbortSignal, timeoutMs?: number}} options
+   * Remove a container. `v: true` also removes the anonymous volumes attached to
+   * it, which is Docker's `v` query parameter and the only way to reclaim a
+   * daemon-generated volume name that has no owner left to look it up by.
+   * @param {{id: string, force?: boolean, signal?: AbortSignal, timeoutMs?: number, v?: boolean}} options
    * @returns {Promise<void>}
    */
   async remove(options) {
-    const query = options.force ? {force: true} : undefined
+    const query = {}
+    if (options.force) query.force = true
+    if (options.v) query.v = true
 
     await this.connection.requestRaw({
       method: "DELETE",
       path: `/containers/${options.id}`,
-      query,
+      query: Object.keys(query).length > 0 ? query : undefined,
       ...(options.signal ? {signal: options.signal} : {}),
       timeoutMs: options.timeoutMs
     })
@@ -346,7 +351,7 @@ class DockerContainers {
 
   /**
    * Fetch container logs. Parses the multiplexed stream header when tty is not used.
-   * @param {{id: string, stdout?: boolean, stderr?: boolean, follow?: boolean, since?: number | string, tail?: string | number, signal?: AbortSignal, timeoutMs?: number, onOutput?: (output: {stream: "stdout" | "stderr", data: string}) => void}} options
+   * @param {{id: string, stdout?: boolean, stderr?: boolean, follow?: boolean, since?: number | string, tail?: string | number, signal?: AbortSignal, timeoutMs?: number, idleTimeoutMs?: number, onOutput?: (output: {stream: "stdout" | "stderr", data: string}) => void}} options
    * @returns {Promise<string>}
    */
   async logs(options) {
@@ -364,6 +369,7 @@ class DockerContainers {
       path: `/containers/${options.id}/logs`,
       query,
       signal: options.signal,
+      idleTimeoutMs: options.idleTimeoutMs,
       timeoutMs: options.timeoutMs
     })
 
@@ -405,6 +411,7 @@ class DockerContainers {
       path: `/exec/${execId}/start`,
       body: {Detach: false, Tty: false},
       signal: options.signal,
+      idleTimeoutMs: options.idleTimeoutMs,
       timeoutMs: options.timeoutMs
     })
 

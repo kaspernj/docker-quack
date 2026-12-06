@@ -98,12 +98,14 @@ Docker connections reuse HTTP sockets by default. Set `keepAlive: false` when ea
 
 ### Timeouts
 
-Buffered Docker API requests default to a 120000ms absolute timeout. Override it on the connection or on a single request; use `0` to disable it. Every high-level command accepts `timeoutMs`. Streaming commands (`pull`, `logs`, `exec`, and `getArchiveStream`) stay untimed by default so they can stay open, but an explicit `timeoutMs` on the command bounds that stream. Low-level requests and container archive transfers also accept an independent `idleTimeoutMs`, which resets on transport progress and leaves `timeoutMs` as the absolute deadline.
+Buffered Docker API requests default to a 120000ms absolute timeout. Override it on the connection or on a single request; use `0` to disable it. Every high-level command accepts `timeoutMs`. Streaming commands (`pull`, `logs`, `exec`, and `getArchiveStream`) carry no absolute deadline so they can stay open, but they do carry a 600000ms inactivity timeout that resets whenever the transport makes progress: a long healthy transfer survives, a stream that delivers nothing for ten minutes rejects with `DockerConnectionTimeoutError` (`timeoutKind: "idle"`). Change the bound with the connection `streamIdleTimeoutMs`, or pass `idleTimeoutMs: 0` for a stream that is expected to stay quiet — a followed log stream of a container that may legitimately produce no output for longer than the bound. An explicit `timeoutMs` on a streaming command adds an absolute deadline on top. Low-level requests and container archive transfers also accept an independent `idleTimeoutMs`, which resets on transport progress and leaves `timeoutMs` as the absolute deadline.
 
 ```js
 const docker = Docker.open({host: "127.0.0.1", port: 2375, timeoutMs: 30000})
 const version = await docker.connection.request({method: "GET", path: "/version", timeoutMs: 5000})
 await docker.containers.logs({id: "container-id", follow: true, timeoutMs: 300000})
+await docker.containers.exec({id: "container-id", Cmd: ["make", "-C", "/src"], idleTimeoutMs: 120000})
+await docker.containers.logs({id: "service-container-id", follow: true, idleTimeoutMs: 0})
 const archive = await docker.containers.getArchiveStream({id: "container-id", path: "/workspace", timeoutMs: 0, idleTimeoutMs: 30000})
 ```
 

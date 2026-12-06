@@ -244,6 +244,22 @@ describe("DockerContainers", () => {
     ])
   })
 
+  it("forwards idleTimeoutMs to the streaming log and exec requests but not to their buffered requests", async () => {
+    const connection = new FakeDockerConnection()
+    const containers = new DockerContainers(connection)
+    const idleTimeoutMs = 30_000
+
+    await containers.logs({id: "container-123", follow: true, idleTimeoutMs})
+    await containers.exec({id: "container-123", Cmd: ["echo", "hello"], idleTimeoutMs})
+
+    expect(connection.calls.map((call) => [call.method, call.path, call.idleTimeoutMs])).toEqual([
+      ["GET", "/containers/container-123/logs", idleTimeoutMs],
+      ["POST", "/containers/container-123/exec", undefined],
+      ["POST", "/exec/exec-123/start", idleTimeoutMs],
+      ["GET", "/exec/exec-123/json", undefined]
+    ])
+  })
+
   it("forwards signal to every container command request without leaking it into the body", async () => {
     const connection = new FakeDockerConnection()
     const containers = new DockerContainers(connection)
@@ -336,6 +352,56 @@ describe("DockerContainers", () => {
 
       expect(captured.method).toEqual("DELETE")
       expect(captured.url).toEqual("/containers/abc123?force=true")
+    } finally {
+      docker.close()
+      server.close()
+    }
+  })
+
+  it("remove({v: true}) sends DELETE /containers/{id}?v=true", async () => {
+    let captured = null
+
+    const server = await createMockServer((req, res) => {
+      captureRequest(req, (data) => {
+        captured = data
+        res.writeHead(204)
+        res.end()
+      })
+    })
+
+    const port = server.address().port
+    const docker = Docker.open({host: "127.0.0.1", port})
+
+    try {
+      await docker.containers.remove({id: "abc123", v: true})
+
+      expect(captured.method).toEqual("DELETE")
+      expect(captured.url).toEqual("/containers/abc123?v=true")
+    } finally {
+      docker.close()
+      server.close()
+    }
+  })
+
+  it("remove({force: true, v: true}) sends DELETE /containers/{id}?force=true&v=true", async () => {
+    let captured = null
+
+    const server = await createMockServer((req, res) => {
+      captureRequest(req, (data) => {
+        captured = data
+        res.writeHead(204)
+        res.end()
+      })
+    })
+
+    const port = server.address().port
+    const docker = Docker.open({host: "127.0.0.1", port})
+
+    try {
+      await docker.containers.remove({id: "abc123", force: true, v: true})
+
+      expect(captured.method).toEqual("DELETE")
+      expect(captured.url).toEqual("/containers/abc123?force=true&v=true")
     } finally {
       docker.close()
       server.close()

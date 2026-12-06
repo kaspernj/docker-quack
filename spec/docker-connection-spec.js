@@ -5,8 +5,10 @@ import {Readable} from "node:stream"
 import tls from "node:tls"
 import * as zlib from "node:zlib"
 import {SnapReqIdleTimeoutError} from "snapreq/errors"
+import {buildCapabilities} from "snapreq/capabilities"
+import SnapReqResponse from "snapreq/response"
 import {describe, expect, it} from "velocious/build/src/testing/test.js"
-import DockerConnection, {DockerConnectionTimeoutError} from "../src/docker-connection.js"
+import DockerConnection, {DEFAULT_STREAM_IDLE_TIMEOUT_MS, DockerConnectionTimeoutError} from "../src/docker-connection.js"
 import {TLS_CERT, TLS_KEY} from "./support/tls-fixture.js"
 
 const supportedResponseContentEncodings = () => [
@@ -47,6 +49,59 @@ const decodeRequestBody = (body, encodingHeader) => {
 
   throw new Error(`Unsupported request body encoding in spec: ${encoding}`)
 }
+
+/**
+ * SnapReq transport stand-in that answers immediately and then delivers the
+ * scripted body chunks, so the progress-resetting idle watchdog is observable
+ * without a real socket: an empty script never makes progress and must hit the
+ * deadline, a delayed script re-arms the watchdog on every delivered chunk.
+ * @param {{chunks: Array<Buffer>, chunkDelayMs: number}} script
+ * @returns {import("snapreq/transports/select").Transport}
+ */
+const scriptedStreamTransport = ({chunks, chunkDelayMs}) => ({
+  capabilities: buildCapabilities({responseStreaming: true, abort: true}),
+  async performRequest(request) {
+    /** @type {Error | null} */
+    let controlError = null
+    /** @type {(() => void) | null} */
+    let release = null
+
+    return new SnapReqResponse({
+      method: request.method,
+      url: request.url,
+      status: 200,
+      stream: (async function* () {
+        for (const chunk of chunks) {
+          if (chunkDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, chunkDelayMs))
+          }
+
+          if (controlError) {
+            throw controlError
+          }
+
+          yield chunk
+        }
+
+        if (chunks.length === 0) {
+          // A stream that delivers nothing stays open until the control cancels it.
+          await new Promise((resolve) => {
+            release = resolve
+          })
+
+          if (controlError) {
+            throw controlError
+          }
+        }
+      })(),
+      onBodyProgress: () => request.onProgress?.("response_body"),
+      cancelBody: (error) => {
+        controlError = error
+        release?.()
+      }
+    })
+  }
+})
 
 describe("DockerConnection", () => {
   it("creates an HTTP connection", () => {
@@ -1295,6 +1350,152 @@ describe("DockerConnection", () => {
       expect(captured.signal).toEqual(signal)
       expect(captured.timeoutMs).toEqual(4_321)
       expect(captured.idleTimeoutMs).toEqual(8_765)
+    } finally {
+      connection.close()
+    }
+  })
+
+  it("applies the connection stream idle default when a streaming request omits idleTimeoutMs", async () => {
+    const connection = new DockerConnection({host: "127.0.0.1", port: 2375})
+    let captured = null
+
+    connection.client = {
+      async requestStream(options) {
+        captured = options
+
+        return {status: 200, streamable: true, stream() { return (async function* () {})() }}
+      },
+      close() {}
+    }
+
+    try {
+      await connection.requestStream({method: "GET", path: "/containers/abc/logs"})
+
+      expect(captured.idleTimeoutMs).toEqual(DEFAULT_STREAM_IDLE_TIMEOUT_MS)
+    } finally {
+      connection.close()
+    }
+  })
+
+  it("keeps buffered requests without an idle timeout when the caller omits one", async () => {
+    const connection = new DockerConnection({host: "127.0.0.1", port: 2375})
+    let captured = null
+
+    connection.client = {
+      async request(options) {
+        captured = options
+
+        return {status: 200, async buffer() { return Buffer.from("{}") }}
+      },
+      close() {}
+    }
+
+    try {
+      await connection.requestRaw({method: "GET", path: "/version"})
+
+      expect(captured.idleTimeoutMs).toEqual(undefined)
+      expect(captured.timeoutMs).toEqual(120_000)
+    } finally {
+      connection.close()
+    }
+  })
+
+  it("fails a stream that delivers nothing at its idle deadline", async () => {
+    const connection = new DockerConnection({host: "127.0.0.1", port: 2375, transport: scriptedStreamTransport({chunks: [], chunkDelayMs: 0})})
+
+    /** @type {unknown | null} */
+    let thrownError = null
+
+    try {
+      const {stream} = await connection.requestStream({method: "GET", path: "/containers/abc/logs", idleTimeoutMs: 60})
+
+      try {
+        for await (const _chunk of stream) {
+          // Consuming nothing is the point: the watchdog must fire on inactivity.
+        }
+      } catch (error) {
+        thrownError = error
+      }
+
+      expect(thrownError).toBeInstanceOf(DockerConnectionTimeoutError)
+      expect(thrownError.timeoutKind).toEqual("idle")
+      expect(thrownError.idleTimeoutMs).toEqual(60)
+    } finally {
+      connection.close()
+    }
+  })
+
+  it("keeps a stream that keeps making progress past its idle deadline", async () => {
+    const connection = new DockerConnection({
+      host: "127.0.0.1",
+      port: 2375,
+      transport: scriptedStreamTransport({chunks: [Buffer.from("a"), Buffer.from("b"), Buffer.from("c"), Buffer.from("d")], chunkDelayMs: 20})
+    })
+
+    try {
+      const {stream} = await connection.requestStream({method: "GET", path: "/containers/abc/logs", idleTimeoutMs: 60})
+      /** @type {string[]} */
+      const chunks = []
+
+      for await (const chunk of stream) {
+        chunks.push(Buffer.from(chunk).toString("utf8"))
+      }
+
+      expect(chunks).toEqual(["a", "b", "c", "d"])
+    } finally {
+      connection.close()
+    }
+  })
+
+  it("applies the connection streamIdleTimeoutMs override to a stream that omits the per-request idle timeout", async () => {
+    const connection = new DockerConnection({
+      host: "127.0.0.1",
+      port: 2375,
+      streamIdleTimeoutMs: 60,
+      transport: scriptedStreamTransport({chunks: [], chunkDelayMs: 0})
+    })
+
+    /** @type {unknown | null} */
+    let thrownError = null
+
+    try {
+      const {stream} = await connection.requestStream({method: "GET", path: "/containers/abc/logs"})
+
+      try {
+        for await (const _chunk of stream) {
+          // The watchdog must fire on inactivity, not on the caller having passed a value.
+        }
+      } catch (error) {
+        thrownError = error
+      }
+
+      expect(thrownError).toBeInstanceOf(DockerConnectionTimeoutError)
+      expect(thrownError.timeoutKind).toEqual("idle")
+      expect(thrownError.idleTimeoutMs).toEqual(60)
+    } finally {
+      connection.close()
+    }
+  })
+
+  it("lets a stream that is expected to stay quiet opt out of the idle watchdog with idleTimeoutMs 0", async () => {
+    const connection = new DockerConnection({
+      host: "127.0.0.1",
+      port: 2375,
+      streamIdleTimeoutMs: 40,
+      transport: scriptedStreamTransport({chunks: [Buffer.from("late")], chunkDelayMs: 80})
+    })
+
+    try {
+      const {stream} = await connection.requestStream({method: "GET", path: "/containers/abc/logs", idleTimeoutMs: 0})
+      /** @type {string[]} */
+      const chunks = []
+
+      for await (const chunk of stream) {
+        chunks.push(Buffer.from(chunk).toString("utf8"))
+      }
+
+      // The single chunk arrives after the connection's 40ms bound was already exceeded.
+      expect(chunks).toEqual(["late"])
     } finally {
       connection.close()
     }
