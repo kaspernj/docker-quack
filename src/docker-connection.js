@@ -51,6 +51,7 @@ import CustomNodeTransport from "./custom-node-transport.js"
  * @property {TlsOptions} [tls] - TLS options for HTTPS connections
  * @property {boolean} [keepAlive] - Reuse HTTP connections across requests. Defaults to true.
  * @property {number} [timeoutMs] - Per-request timeout for buffered requests. An unreachable host that accepts the connection but never responds would otherwise hang forever. Defaults to 120000ms. Set to 0 to disable.
+ * @property {number} [streamIdleTimeoutMs] - Inactivity timeout for streaming requests, reset by transport progress, so a long healthy transfer survives while a stream that stops delivering anything fails. Defaults to 600000ms. Set to 0 to disable. A stream that is expected to stay quiet on purpose (a followed log stream for a container that may produce no output for longer than this) must pass `idleTimeoutMs: 0` per request.
  * @property {import("node:http").Agent} [agent] - Custom HTTP agent for callers that need to supply their own socket transport.
  * @property {import("node:https").Agent} [httpsAgent] - Custom HTTPS agent for callers that need to supply their own socket transport.
  * @property {import("./custom-node-transport.js").CreateConnection} [createConnection] - Custom HTTP socket factory used to build an internal agent.
@@ -82,7 +83,7 @@ import CustomNodeTransport from "./custom-node-transport.js"
  * @property {AbortSignal} [signal] - Optional abort signal for streaming requests
  * @property {boolean | RetryOptions} [retry] - Retry transient Docker API or connection failures
  * @property {number} [timeoutMs] - Overrides the per-request timeout for this request. Buffered requests use the connection default when omitted; streaming requests only time out when this is set. Set to 0 to disable.
- * @property {number} [idleTimeoutMs] - Inactivity timeout forwarded to SnapReq. Set to 0 to disable.
+ * @property {number} [idleTimeoutMs] - Inactivity timeout forwarded to SnapReq. Buffered requests have no default; streaming requests fall back to the connection `streamIdleTimeoutMs`. Set to 0 to disable.
  */
 
 /**
@@ -95,6 +96,10 @@ const RETRYABLE_ERROR_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "EHOSTUNREA
 const RETRYABLE_DOCKER_API_STATUS_CODES = new Set([502, 503, 504])
 const DEFAULT_ACCEPT_ENCODING = ["gzip", "deflate", "br", ...(typeof zlib.createZstdDecompress === "function" ? ["zstd"] : [])].join(", ")
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
+
+// Streaming requests stay open by design, so an absolute deadline is wrong for them;
+// 10 minutes of delivered nothing is the point where a stream is dead rather than slow.
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 600_000
 
 /** Docker Engine API error with status metadata. */
 export class DockerApiError extends Error {
@@ -154,6 +159,7 @@ class DockerConnection {
     this.useTls = !!options.tls || !!options.httpsAgent || !!options.createTlsConnection
     this.keepAlive = options.keepAlive ?? true
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
 
     const protocol = this.useTls ? "https" : "http"
     // Bracket IPv6 literals (for example `::1`) so the composed URL is valid;
@@ -433,6 +439,7 @@ class DockerConnection {
   async requestStream(options) {
     const fullPath = this.buildPath(options.path, options.query)
     const timeoutMs = options.timeoutMs ?? this.timeoutMs
+    const idleTimeoutMs = options.idleTimeoutMs ?? this.streamIdleTimeoutMs
     let response
 
     try {
@@ -442,7 +449,7 @@ class DockerConnection {
         body: options.body,
         bodyCompression: options.bodyCompression,
         headers: this.requestHeaders(options.headers),
-        idleTimeoutMs: options.idleTimeoutMs,
+        idleTimeoutMs,
         signal: options.signal,
         timeoutMs: options.timeoutMs
       })

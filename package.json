@@ -4,11 +4,19 @@
   "description": "Docker Engine API client with HTTP keep-alive for Node.js",
   "type": "module",
   "main": "src/index.js",
+  "types": "./src/index.d.ts",
+  "files": [
+    "src",
+    "README.md",
+    "changelog.d"
+  ],
   "scripts": {
     "lint": "npm run eslint && npm run typecheck",
     "test": "velocious test spec --ignore spec/integration",
     "test:integration": "velocious test spec/integration",
     "typecheck": "tsc --noEmit",
+    "build:types": "find src \\( -name '*.d.ts' -o -name '*.d.ts.map' \\) -delete && tsc -p tsconfig.types.json",
+    "prepack": "npm run build:types",
     "release:patch": "release-patch",
     "eslint": "eslint src spec"
   },
