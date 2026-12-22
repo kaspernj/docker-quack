@@ -224,6 +224,9 @@ const images = await docker.images.list()
 // Remove
 await docker.images.remove({name: "alpine:3.21"})
 
+// Remove only the target, preserving untagged parents.
+await docker.images.remove({name: "example:child", noPrune: true})
+
 // Prune unused images. timeoutMs overrides the timeout for long-running prune requests.
 await docker.images.prune({filters: {dangling: ["false"]}, timeoutMs: 300000})
 ```

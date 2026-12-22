@@ -145,17 +145,20 @@ class DockerImages {
   }
 
   /**
-   * Remove an image.
-   * @param {{name: string, force?: boolean, signal?: AbortSignal, timeoutMs?: number}} options
+   * Remove an image. Set noPrune to keep untagged parent images.
+   * @param {{name: string, force?: boolean, noPrune?: boolean, signal?: AbortSignal, timeoutMs?: number}} options
    * @returns {Promise<DockerImageDeleteResponse[]>}
    */
   async remove(options) {
-    const query = options.force ? {force: true} : undefined
+    const query = {
+      ...(options.force ? {force: true} : {}),
+      ...(options.noPrune ? {noprune: true} : {})
+    }
 
     return await this.connection.request({
       method: "DELETE",
       path: `/images/${options.name}`,
-      query,
+      query: options.force || options.noPrune ? query : undefined,
       ...(options.signal ? {signal: options.signal} : {}),
       timeoutMs: options.timeoutMs
     })

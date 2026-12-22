@@ -272,6 +272,14 @@ describe("DockerImages", () => {
       expect(captured.url).toEqual("/images/ubuntu:24.04")
       expect(result.length).toEqual(2)
       expect(result[0].Untagged).toEqual("ubuntu:24.04")
+
+      await docker.images.remove({name: "ubuntu:24.04", noPrune: true})
+      expect(captured.url).toEqual("/images/ubuntu:24.04?noprune=true")
+
+      await docker.images.remove({name: "ubuntu:24.04", force: true, noPrune: true})
+      const query = new URL(captured.url, "http://localhost").searchParams
+      expect(query.get("force")).toEqual("true")
+      expect(query.get("noprune")).toEqual("true")
     } finally {
       docker.close()
       server.close()
